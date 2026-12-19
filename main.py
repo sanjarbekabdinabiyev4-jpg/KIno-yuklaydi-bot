@@ -1830,7 +1830,48 @@ async def fsm_episode_video_wrong(message: Message) -> None:
     await message.answer("❌ Iltimos, video yoki video-fayl yuboring! (Yuklashni to'xtatish uchun /cancel yoki tugmani bosing)")
 
 
-pending_quick_videos: dict[int, dict] = {}
+pending_quick_videos: dict[int, list[dict]] = {}
+quick_media_tasks: dict[int, asyncio.Task] = {}
+
+
+async def _flush_quick_media_prompt(chat_id: int, user_id: int) -> None:
+    """Bir nechta video forward qilinganda 1.5s kutib, bitta umumiy tanlov xabarini chiqaradi."""
+    await asyncio.sleep(1.5)
+    quick_media_tasks.pop(user_id, None)
+    items = pending_quick_videos.get(user_id, [])
+    if not items:
+        return
+
+    builder = InlineKeyboardBuilder()
+    if len(items) == 1:
+        builder.row(
+            InlineKeyboardButton(text="🧸 Yangi Multfilm (1 qismli)", callback_data="quick_cartoon"),
+            InlineKeyboardButton(text="🎬 Yangi Kino",               callback_data="quick_movie"),
+        )
+        builder.row(
+            InlineKeyboardButton(text="📺 Serialga qism qo'shish",    callback_data="quick_series_list"),
+        )
+        text = (
+            "📥 <b>Video qabul qilindi!</b>\n\n"
+            "Ushbu videoni nima sifatida saqlamoqchisiz? Tanlang 👇"
+        )
+    else:
+        builder.row(
+            InlineKeyboardButton(
+                text=f"📺 Serialga qismlar qo'shish ({len(items)} ta)",
+                callback_data="quick_series_list",
+            ),
+        )
+        text = (
+            f"📥 <b>{len(items)} ta video birdaniga qabul qilindi!</b>\n\n"
+            f"Barchasini birga qaysi serialga qo'shmoqchisiz? Tanlang 👇"
+        )
+    builder.row(InlineKeyboardButton(text="❌ Bekor qilish", callback_data="cancel_action"))
+
+    try:
+        await bot.send_message(chat_id=chat_id, text=text, reply_markup=builder.as_markup())
+    except Exception as e:
+        logger.warning(f"Quick media prompt xatolik: {e}")
 
 
 @dp.message(StateFilter(None), IsAdmin(), F.video | F.document)
@@ -1838,39 +1879,35 @@ async def handle_unprompted_media(message: Message, state: FSMContext) -> None:
     file_id = message.video.file_id if message.video else message.document.file_id
     caption = message.caption or ""
     filename = message.document.file_name if message.document else ""
+    user_id = message.from_user.id
 
-    pending_quick_videos[message.from_user.id] = {
+    item = {
         "file_id": file_id,
         "caption": caption,
         "filename": filename,
     }
 
-    builder = InlineKeyboardBuilder()
-    builder.row(
-        InlineKeyboardButton(text="🧸 Yangi Multfilm (1 qismli)", callback_data="quick_cartoon"),
-        InlineKeyboardButton(text="🎬 Yangi Kino",               callback_data="quick_movie"),
-    )
-    builder.row(
-        InlineKeyboardButton(text="📺 Serialga qism qo'shish",    callback_data="quick_series_list"),
-    )
-    builder.row(
-        InlineKeyboardButton(text="❌ Bekor qilish",             callback_data="cancel_action"),
-    )
+    task = quick_media_tasks.get(user_id)
+    if task and not task.done():
+        task.cancel()
+        pending_quick_videos.setdefault(user_id, []).append(item)
+    else:
+        pending_quick_videos[user_id] = [item]
 
-    await message.answer(
-        "📥 <b>Video qabul qilindi!</b>\n\n"
-        "Ushbu videoni nima sifatida saqlamoqchisiz? Tanlang 👇",
-        reply_markup=builder.as_markup(),
+    quick_media_tasks[user_id] = asyncio.create_task(
+        _flush_quick_media_prompt(message.chat.id, user_id)
     )
 
 
 @dp.callback_query(F.data == "quick_cartoon", IsAdmin())
 async def cb_quick_cartoon(call: CallbackQuery, state: FSMContext) -> None:
+    await call.answer()
     user_id = call.from_user.id
-    info = pending_quick_videos.pop(user_id, None)
-    if not info:
+    items = pending_quick_videos.pop(user_id, None)
+    if not items:
         await call.answer("❌ Video ma'lumoti eskirgan, iltimos qaytadan yuboring!", show_alert=True)
         return
+    info = items[0]
 
     await state.clear()
     next_code = await db.get_next_code()
@@ -1892,11 +1929,13 @@ async def cb_quick_cartoon(call: CallbackQuery, state: FSMContext) -> None:
 
 @dp.callback_query(F.data == "quick_movie", IsAdmin())
 async def cb_quick_movie(call: CallbackQuery, state: FSMContext) -> None:
+    await call.answer()
     user_id = call.from_user.id
-    info = pending_quick_videos.pop(user_id, None)
-    if not info:
+    items = pending_quick_videos.pop(user_id, None)
+    if not items:
         await call.answer("❌ Video ma'lumoti eskirgan, iltimos qaytadan yuboring!", show_alert=True)
         return
+    info = items[0]
 
     await state.clear()
     next_code = await db.get_next_code()
@@ -1917,9 +1956,10 @@ async def cb_quick_movie(call: CallbackQuery, state: FSMContext) -> None:
 
 @dp.callback_query(F.data == "quick_series_list", IsAdmin())
 async def cb_quick_series_list(call: CallbackQuery, state: FSMContext) -> None:
+    await call.answer()
     user_id = call.from_user.id
-    info = pending_quick_videos.get(user_id)
-    if not info:
+    items = pending_quick_videos.get(user_id)
+    if not items:
         await call.answer("❌ Video ma'lumoti eskirgan!", show_alert=True)
         return
 
@@ -1937,8 +1977,9 @@ async def cb_quick_series_list(call: CallbackQuery, state: FSMContext) -> None:
     builder.adjust(1)
     builder.row(InlineKeyboardButton(text="🔙 Orqaga", callback_data="cancel_action"))
 
+    count_text = f"{len(items)} ta qism" if len(items) > 1 else "Ushbu qism"
     await call.message.edit_text(
-        "📺 <b>Ushbu qism qaysi serialga tegishli?</b>\n\n"
+        f"📺 <b>{count_text} qaysi serialga tegishli?</b>\n\n"
         "Serialni tanlang 👇",
         reply_markup=builder.as_markup(),
     )
@@ -1946,13 +1987,61 @@ async def cb_quick_series_list(call: CallbackQuery, state: FSMContext) -> None:
 
 @dp.callback_query(F.data.startswith("qser_"), IsAdmin())
 async def cb_quick_series_selected(call: CallbackQuery, state: FSMContext) -> None:
+    await call.answer()
     series_code = int(call.data.split("_")[1])
     user_id = call.from_user.id
-    info = pending_quick_videos.get(user_id)
-    if not info:
+    items = pending_quick_videos.get(user_id)
+    if not items:
         await call.answer("❌ Video topilmadi!", show_alert=True)
         return
 
+    if len(items) > 1:
+        items = pending_quick_videos.pop(user_id, [])
+        await call.message.edit_text(f"⏳ <b>{len(items)} ta video saqlanmoqda...</b>")
+
+        new_eps: list[int] = []
+        updated_eps: list[int] = []
+        async with episode_upload_lock:
+            for item in items:
+                detected_ep = extract_episode_number(item["caption"], item["filename"])
+                next_ep = await db.get_next_episode_num(series_code)
+                episodes = await db.get_episodes(series_code)
+                existing_nums = {e["episode_num"] for e in episodes}
+
+                if detected_ep is not None and detected_ep > 0:
+                    if detected_ep in existing_nums and next_ep > 10 and detected_ep == 1:
+                        ep_num = next_ep
+                    else:
+                        ep_num = detected_ep
+                else:
+                    ep_num = next_ep
+
+                success, is_new = await db.add_episode(series_code, ep_num, item["file_id"])
+                if success:
+                    if is_new:
+                        new_eps.append(ep_num)
+                    else:
+                        updated_eps.append(ep_num)
+
+        series = await db.get_series_by_code(series_code)
+        title = series["title"] if series else f"Serial {series_code}"
+        episodes = await db.get_episodes(series_code)
+        ranges = format_episode_ranges(episodes)
+        missing_text = find_missing_ranges(episodes)
+
+        lines = [f"✅ <b>{title}</b> serialiga <b>{len(new_eps) + len(updated_eps)} ta</b> video saqlandi!\n"]
+        if new_eps:
+            lines.append(f"➕ <b>Yangi qo'shildi ({len(new_eps)} ta):</b> {format_episode_ranges([{'episode_num': x} for x in new_eps])}")
+        if updated_eps:
+            lines.append(f"🔄 <b>Yangilandi ({len(updated_eps)} ta):</b> {format_episode_ranges([{'episode_num': x} for x in updated_eps])}")
+        lines.append(f"\n📼 <b>Bazada jami:</b> {ranges} (<b>{len(episodes)} ta</b>)")
+        if missing_text:
+            lines.append(f"⚠️ <b>Yetishmayotgan qismlar:</b> <code>{missing_text}</code>")
+
+        await call.message.edit_text("\n".join(lines), reply_markup=back_to_admin_kb())
+        return
+
+    info = items[0]
     file_id = info["file_id"]
     caption = info["caption"]
     filename = info["filename"]
@@ -2015,16 +2104,17 @@ async def cb_quick_series_selected(call: CallbackQuery, state: FSMContext) -> No
 
 @dp.callback_query(F.data.startswith("save_qep_"), IsAdmin())
 async def cb_save_quick_episode(call: CallbackQuery) -> None:
+    await call.answer()
     parts = call.data.split("_")
     series_code = int(parts[2])
     ep_num = int(parts[3])
     user_id = call.from_user.id
-    info = pending_quick_videos.pop(user_id, None)
-    if not info:
+    items = pending_quick_videos.pop(user_id, None)
+    if not items:
         await call.answer("❌ Video ma'lumoti eskirgan!", show_alert=True)
         return
 
-    file_id = info["file_id"]
+    file_id = items[0]["file_id"]
     success, is_new = await db.add_episode(series_code, ep_num, file_id)
     series = await db.get_series_by_code(series_code)
     title = series["title"] if series else f"Serial {series_code}"
