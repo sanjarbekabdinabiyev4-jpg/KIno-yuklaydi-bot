@@ -308,8 +308,11 @@ async def safe_edit_text(
         try:
             await call.message.edit_text(text, reply_markup=reply_markup)
         except TelegramBadRequest as e:
-            if "there is no text in the message to edit" in str(e).lower():
+            err = str(e).lower()
+            if "there is no text in the message to edit" in err:
                 await call.message.answer(text, reply_markup=reply_markup)
+            elif "message is not modified" in err:
+                pass
             else:
                 raise
 
@@ -1603,7 +1606,7 @@ async def enter_episode_upload_mode(target_message: Message, state: FSMContext, 
     missing_notice = f"\n⚠️ <b>Yetishmayotgan qismlar:</b> {missing_text}\n" if missing_text else ""
 
     builder = InlineKeyboardBuilder()
-    builder.row(InlineKeyboardButton(text="✅ Yuklashni tugatish", callback_data="finish_episodes"))
+    builder.row(InlineKeyboardButton(text="✅ Yuklashni tugatish", callback_data=f"finish_episodes_{code}"))
 
     text = (
         f"📺 Tanlangan serial: <b>{series['title']}</b> (Kodi: <code>{code}</code>)\n"
@@ -1712,7 +1715,7 @@ async def _flush_batch_summary(chat_id: int, user_id: int, series_code: int, ser
     lines.append("\n▶️ Yana video tashlashingiz yoki tugatish tugmasini bosishingiz mumkin:")
 
     builder = InlineKeyboardBuilder()
-    builder.row(InlineKeyboardButton(text="✅ Yuklashni tugatish", callback_data="finish_episodes"))
+    builder.row(InlineKeyboardButton(text="✅ Yuklashni tugatish", callback_data=f"finish_episodes_{series_code}"))
 
     try:
         await bot.send_message(chat_id=chat_id, text="\n".join(lines), reply_markup=builder.as_markup())
@@ -1778,21 +1781,41 @@ async def fsm_episode_video(message: Message, state: FSMContext) -> None:
     )
 
 
-@dp.callback_query(F.data == "finish_episodes", IsAdmin())
+@dp.callback_query((F.data == "finish_episodes") | F.data.startswith("finish_episodes_"), IsAdmin())
 async def cb_finish_episodes(call: CallbackQuery, state: FSMContext) -> None:
+    await call.answer()
     data = await state.get_data()
-    series_title = data.get("series_title", "Serial")
     series_code = data.get("series_code")
+    series_title = data.get("series_title")
+
+    if not series_code and call.data.startswith("finish_episodes_"):
+        raw_code = call.data.split("_", 2)[2]
+        if raw_code.isdigit():
+            series_code = int(raw_code)
+
     await state.clear()
 
-    episodes = await db.get_episodes(series_code) if series_code else []
+    if not series_code:
+        await safe_edit_text(
+            call,
+            "✅ <b>Yuklash yakunlandi!</b>",
+            reply_markup=admin_panel_kb(),
+        )
+        return
+
+    if not series_title:
+        series = await db.get_series_by_code(series_code)
+        series_title = series["title"] if series else f"Serial {series_code}"
+
+    episodes = await db.get_episodes(series_code)
     total = len(episodes)
     ranges_text = format_episode_ranges(episodes)
     missing_text = find_missing_ranges(episodes)
 
     missing_info = f"\n⚠️ <b>Yetishmayotgan qismlar:</b> {missing_text}" if missing_text else ""
 
-    await call.message.edit_text(
+    await safe_edit_text(
+        call,
         f"🎉 <b>Qismlar yuklash yakunlandi!</b>\n\n"
         f"📺 Serial: <b>{series_title}</b> (Kodi: <code>{series_code}</code>)\n"
         f"📼 Mavjud qismlar: <b>{ranges_text}</b>\n"
