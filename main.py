@@ -292,6 +292,28 @@ def back_to_admin_kb() -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
+async def safe_edit_text(
+    call: CallbackQuery,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    """Rasm yoki media xabarlarda edit_text xato bermasligi uchun xavfsiz tahrirlash."""
+    if call.message.photo or call.message.video or call.message.document:
+        try:
+            await call.message.delete()
+        except Exception:
+            pass
+        await call.message.answer(text, reply_markup=reply_markup)
+    else:
+        try:
+            await call.message.edit_text(text, reply_markup=reply_markup)
+        except TelegramBadRequest as e:
+            if "there is no text in the message to edit" in str(e).lower():
+                await call.message.answer(text, reply_markup=reply_markup)
+            else:
+                raise
+
+
 def confirm_kb() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.row(
@@ -1002,7 +1024,9 @@ async def cmd_admin_denied(message: Message) -> None:
 
 @dp.callback_query(F.data == "admin_panel", IsAdmin())
 async def cb_admin_panel(call: CallbackQuery) -> None:
-    await call.message.edit_text(
+    await call.answer()
+    await safe_edit_text(
+        call,
         "⚙️ <b>Admin Panel</b>\n\nKerakli amaliyotni tanlang 👇",
         reply_markup=admin_panel_kb(),
     )
@@ -1015,6 +1039,7 @@ async def cb_admin_panel_denied(call: CallbackQuery) -> None:
 
 @dp.callback_query(F.data == "admin_stats", IsAdmin())
 async def cb_admin_stats(call: CallbackQuery) -> None:
+    await call.answer()
     movies_count = await db.get_movies_count()
     series_count = await db.get_series_count()
     users_count  = await db.get_users_count()
@@ -1025,11 +1050,12 @@ async def cb_admin_stats(call: CallbackQuery) -> None:
         f"📺 Seriallar soni:    <b>{series_count}</b> ta\n"
         f"👥 Foydalanuvchilar: <b>{users_count}</b> ta"
     )
-    await call.message.edit_text(text, reply_markup=back_to_admin_kb())
+    await safe_edit_text(call, text, reply_markup=back_to_admin_kb())
 
 
 @dp.callback_query(F.data == "admin_all_links", IsAdmin())
 async def cb_admin_all_links(call: CallbackQuery) -> None:
+    await call.answer()
     movies = await db.get_all_movies()
     series = await db.get_all_series()
 
@@ -1258,6 +1284,7 @@ async def fsm_channel_url(message: Message, state: FSMContext) -> None:
 
 @dp.callback_query(F.data == "admin_add_cartoon", IsAdmin())
 async def cb_admin_add_cartoon(call: CallbackQuery) -> None:
+    await call.answer()
     builder = InlineKeyboardBuilder()
     builder.row(
         InlineKeyboardButton(text="🎬 1 qismli multfilm (kino)", callback_data="add_cartoon_movie"),
@@ -1265,7 +1292,8 @@ async def cb_admin_add_cartoon(call: CallbackQuery) -> None:
     )
     builder.row(InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel"))
 
-    await call.message.edit_text(
+    await safe_edit_text(
+        call,
         "🧸 <b>Multfilm qo'shish</b>\n\n"
         "Qaysi turdagi multfilm qo'shmoqchisiz?\n\n"
         "• <b>1 qismli multfilm</b> — to'liq metrajli multfilm kino (masalan: <i>Shrek, Moana</i>)\n"
@@ -1309,10 +1337,12 @@ async def cb_add_cartoon_series(call: CallbackQuery, state: FSMContext) -> None:
 
 @dp.callback_query(F.data == "admin_create_series", IsAdmin())
 async def cb_create_series_start(call: CallbackQuery, state: FSMContext) -> None:
+    await call.answer()
     next_code = await db.get_next_code()
     await state.update_data(code=next_code)
     await state.set_state(AddSeriesStates.waiting_title)
-    await call.message.edit_text(
+    await safe_edit_text(
+        call,
         f"📺 <b>Yangi serial yaratish</b>\n\n"
         f"🔢 Ushbu serial uchun avtomatik kod: <b>{next_code}</b>\n\n"
         f"<b>1-qadam:</b> Serial nomini kiriting:\n"
@@ -1323,6 +1353,9 @@ async def cb_create_series_start(call: CallbackQuery, state: FSMContext) -> None
 
 @dp.message(AddSeriesStates.waiting_title, IsAdmin())
 async def fsm_series_title(message: Message, state: FSMContext) -> None:
+    if not message.text:
+        await message.answer("❌ Iltimos, serial nomini matn ko'rinishida kiriting!")
+        return
     title = message.text.strip()
     await state.update_data(title=title)
     data = await state.get_data()
@@ -1337,13 +1370,16 @@ async def fsm_series_title(message: Message, state: FSMContext) -> None:
         return
     await state.set_state(AddSeriesStates.waiting_genre)
     await message.answer(
-        "<b>3-qadam:</b> Serial janrini kiriting:\n"
+        "<b>2-qadam:</b> Serial janrini kiriting:\n"
         "<i>Misol: Jangari, Kriminal, Drama</i>"
     )
 
 
 @dp.message(AddSeriesStates.waiting_genre, IsAdmin())
 async def fsm_series_genre(message: Message, state: FSMContext) -> None:
+    if not message.text:
+        await message.answer("❌ Iltimos, serial janrini matn ko'rinishida kiriting!")
+        return
     genre = message.text.strip()
     await state.update_data(genre=genre)
     await state.set_state(AddSeriesStates.waiting_poster)
@@ -1366,6 +1402,9 @@ async def fsm_series_poster_photo(message: Message, state: FSMContext) -> None:
         poster_file_id=poster_id,
     )
     if success:
+        builder = InlineKeyboardBuilder()
+        builder.row(InlineKeyboardButton(text=f"➕ Qismlarni yuklash ({data['title']})", callback_data=f"sel_ser_{data['code']}"))
+        builder.row(InlineKeyboardButton(text="⚙️ Admin Panel", callback_data="admin_panel"))
         await message.answer_photo(
             photo=poster_id,
             caption=(
@@ -1373,9 +1412,9 @@ async def fsm_series_poster_photo(message: Message, state: FSMContext) -> None:
                 f"📺 <b>Nomi:</b> {data['title']}\n"
                 f"🔢 <b>Kodi:</b> <code>{data['code']}</code>\n"
                 f"🎭 <b>Janr:</b> {data['genre']}\n\n"
-                f"Endi '➕ Serialga qism qo'shish' orqali qismlarini yuklashingiz mumkin."
+                f"Endi quyidagi tugma orqali qismlarini yuklashingiz mumkin 👇"
             ),
-            reply_markup=admin_panel_kb(),
+            reply_markup=builder.as_markup(),
         )
     else:
         await message.answer("❌ Xatolik yuz berdi. Qayta urinib ko'ring.", reply_markup=back_to_admin_kb())
@@ -1576,17 +1615,24 @@ async def enter_episode_upload_mode(target_message: Message, state: FSMContext, 
         f"Yuklab bo'lgach, pastdagi <b>'✅ Yuklashni tugatish'</b> tugmasini bosing 👇"
     )
 
-    if is_callback:
+    if is_callback and not (target_message.photo or target_message.video or target_message.document):
         await target_message.edit_text(text, reply_markup=builder.as_markup())
     else:
+        if is_callback:
+            try:
+                await target_message.delete()
+            except Exception:
+                pass
         await target_message.answer(text, reply_markup=builder.as_markup())
 
 
 @dp.callback_query(F.data == "admin_add_episode", IsAdmin())
 async def cb_add_episode_start(call: CallbackQuery, state: FSMContext) -> None:
+    await call.answer()
     series_list = await db.get_all_series()
     if not series_list:
-        await call.message.edit_text(
+        await safe_edit_text(
+            call,
             "⚠️ Bazada hech qanday serial yo'q!\n"
             "Avval <b>'📺 Yangi serial yaratish'</b> tugmasi orqali serial yarating.",
             reply_markup=back_to_admin_kb(),
@@ -1602,11 +1648,12 @@ async def cb_add_episode_start(call: CallbackQuery, state: FSMContext) -> None:
     builder.adjust(1)
     builder.row(InlineKeyboardButton(text="◀️ Admin Panel", callback_data="admin_panel"))
 
-    await call.message.edit_text(text, reply_markup=builder.as_markup())
+    await safe_edit_text(call, text, reply_markup=builder.as_markup())
 
 
 @dp.callback_query(F.data.startswith("sel_ser_"), IsAdmin())
 async def cb_sel_series_for_ep(call: CallbackQuery, state: FSMContext) -> None:
+    await call.answer()
     code = int(call.data.split("_")[2])
     await enter_episode_upload_mode(call.message, state, code, is_callback=True)
 
@@ -2021,10 +2068,12 @@ async def cb_confirm_clear_episodes(call: CallbackQuery) -> None:
 
 @dp.callback_query(F.data == "admin_add_movie", IsAdmin())
 async def cb_add_movie_start(call: CallbackQuery, state: FSMContext) -> None:
+    await call.answer()
     next_code = await db.get_next_code()
     await state.update_data(kino_kodi=next_code)
     await state.set_state(AddMovieStates.waiting_video)
-    await call.message.edit_text(
+    await safe_edit_text(
+        call,
         f"🎬 <b>Yangi kino qo'shish</b>\n\n"
         f"🔢 Ushbu kino uchun avtomatik kod: <b>{next_code}</b>\n\n"
         f"<b>1-qadam:</b> Kino videosini yuboring 👇\n\n"
